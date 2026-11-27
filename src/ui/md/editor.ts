@@ -13,6 +13,7 @@ import {
   Prec,
   RangeSetBuilder,
   type Extension,
+  type SelectionRange,
 } from "@codemirror/state";
 import {
   Decoration,
@@ -334,8 +335,20 @@ const theme = EditorView.theme({
     minHeight: "0",
   },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "inherit", lineHeight: "inherit", overflow: "auto" },
+  ".cm-scroller": {
+    fontFamily: "inherit",
+    lineHeight: "inherit",
+    overflow: "auto",
+    flex: "1 1 auto",
+    minHeight: "0",
+    height: "auto",
+    flexDirection: "column",
+    alignItems: "stretch !important",
+  },
   ".cm-content": {
+    flex: "1 0 auto",
+    width: "100%",
+    minWidth: "0",
     padding: "0",
     minHeight: "calc(var(--wb-md-rows, 1) * 1lh)",
     caretColor: "var(--wb-accent, #b76449)",
@@ -393,6 +406,86 @@ const theme = EditorView.theme({
   },
   ".cm-md-tag": { color: "var(--wb-ink-3, #8b857a)" },
 });
+
+export interface FieldFocusView {
+  contentDOM: HTMLElement;
+  scrollDOM: HTMLElement;
+  hasFocus: boolean;
+  state: {
+    doc: { length: number };
+    selection: { main: { anchor: number; eq: (other: SelectionRange) => boolean } };
+  };
+  posAtCoords: (coords: { x: number; y: number }, precise?: boolean) => number | null;
+  dispatch: (spec: { selection: SelectionRange }) => void;
+  focus: () => void;
+}
+
+/**
+ * Clicking padding or empty space inside a field box (outside `.cm-content`) still focuses the
+ * editor and places the caret naturally, without hijacking scrollbars, resize handles, or touch drags.
+ */
+export function bindFieldFocus(
+  parent: HTMLElement,
+  view: FieldFocusView,
+  isDisabled: () => boolean,
+): () => void {
+  let lastTouch = 0;
+  const isScrollbarClick = (event: MouseEvent) => {
+    if (event.target !== view.scrollDOM) return false;
+    const rect = view.scrollDOM.getBoundingClientRect();
+    const left = rect.left + view.scrollDOM.clientLeft;
+    const top = rect.top + view.scrollDOM.clientTop;
+    return (
+      event.clientX < left ||
+      event.clientX >= left + view.scrollDOM.clientWidth ||
+      event.clientY < top ||
+      event.clientY >= top + view.scrollDOM.clientHeight
+    );
+  };
+  const isResizeHandle = (event: MouseEvent) => {
+    if (event.target !== parent) return false;
+    const resize = globalThis.getComputedStyle?.(parent)?.resize;
+    if (!resize || resize === "none") return false;
+    const rect = parent.getBoundingClientRect();
+    return event.clientX >= rect.right - 18 && event.clientY >= rect.bottom - 18;
+  };
+  const shouldForward = (event: MouseEvent) => {
+    if (isDisabled() || event.button !== 0 || event.defaultPrevented) return false;
+    const target = event.target as Node | null;
+    if (!target || !parent.contains(target) || view.contentDOM.contains(target)) return false;
+    return !isScrollbarClick(event) && !isResizeHandle(event);
+  };
+  const focusAtPoint = (event: MouseEvent) => {
+    const pos =
+      view.posAtCoords({ x: event.clientX, y: event.clientY }, false) ??
+      (event.clientY < view.contentDOM.getBoundingClientRect().top ? 0 : view.state.doc.length);
+    const selection = event.shiftKey
+      ? EditorSelection.range(view.state.selection.main.anchor, pos)
+      : EditorSelection.cursor(pos);
+    if (!view.state.selection.main.eq(selection)) view.dispatch({ selection });
+    view.focus();
+  };
+  const onPointerDown = (event: PointerEvent) => {
+    lastTouch = event.pointerType === "touch" ? Date.now() : 0;
+  };
+  const onMouseDown = (event: MouseEvent) => {
+    if (Date.now() - lastTouch < 1000 || !shouldForward(event)) return;
+    event.preventDefault();
+    focusAtPoint(event);
+  };
+  const onClick = (event: MouseEvent) => {
+    if (!shouldForward(event)) return;
+    if (Date.now() - lastTouch < 1000 || !view.hasFocus) focusAtPoint(event);
+  };
+  parent.addEventListener("pointerdown", onPointerDown);
+  parent.addEventListener("mousedown", onMouseDown);
+  parent.addEventListener("click", onClick);
+  return () => {
+    parent.removeEventListener("pointerdown", onPointerDown);
+    parent.removeEventListener("mousedown", onMouseDown);
+    parent.removeEventListener("click", onClick);
+  };
+}
 
 export function createMdEditor(parent: HTMLElement, options: MdOptions): MdHandle {
   const access = new Compartment();
@@ -466,6 +559,8 @@ export function createMdEditor(parent: HTMLElement, options: MdOptions): MdHandl
       ],
     }),
   });
+  const unbindFocus = bindFieldFocus(parent, view, () => disabled);
+
   return {
     view,
     setDisabled(value) {
@@ -495,6 +590,9 @@ export function createMdEditor(parent: HTMLElement, options: MdOptions): MdHandl
           selection: EditorSelection.cursor(Math.max(0, Math.min(caret, view.state.doc.length))),
         });
     },
-    destroy: () => view.destroy(),
+    destroy() {
+      unbindFocus();
+      view.destroy();
+    },
   };
 }
